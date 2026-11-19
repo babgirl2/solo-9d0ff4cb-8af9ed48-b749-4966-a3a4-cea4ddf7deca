@@ -46,12 +46,54 @@ docker compose down -v       # 连租约数据一起清空
   不会出现"已发 ACK 但库中无记录"。
 - **重启不丢租约**：offered 与 bound 都落库。容器重启后已确认租约仍在，到期时间不变，
   其他客户端不能抢占，原客户端可继续续租；已过期的记录在下次事务中被回收。
+- **已确认归属可回查**：每次 ACK 都会在同一事务里写入一条“已确认归属时段”
+  （`lease_assignments`），只记录服务器真正确认过的归属。可按地址 + UTC 时刻查询；
+  续租延长同一时段，RELEASE / DECLINE / 到期会把它截止。详见下文。
 - **并发**：所有分配/确认/释放都在同一把进程内锁 + SQLite 写事务中完成，
   状态表主键为地址，并有"每个客户端最多一条 active 租约"的部分唯一索引兜底。
 - **地址池耗尽**时静默丢弃 DISCOVER（不伪造地址）。
 
 支持的消息类型：DISCOVER、REQUEST、RELEASE，另外对 DECLINE 做隔离、对 INFORM 返回
 ACK。中继（giaddr 非零）请求会被忽略——本服务不监听 67/udp。
+
+## 按地址与 UTC 时刻查询归属
+
+网管排查异常流量时，需要知道“某时刻这个 IPv4 地址被确认给了谁”。网页底部有查询面板，
+也可以用 API：
+
+```bash
+# 当前时刻
+curl -s 'http://localhost:8080/api/ownership?ip=192.0.2.100' | python3 -m json.tool
+# 指定 UTC 时刻（ISO-8601；带 Z 或 +08:00 等偏移，不带偏移按 UTC 解释）
+curl -s 'http://localhost:8080/api/ownership?ip=192.0.2.100&at=2026-11-18T08:30:00Z' \
+  | python3 -m json.tool
+```
+
+返回要点：
+
+| 字段 | 含义 |
+| --- | --- |
+| `found` / `conclusion` | 该时刻是否有已确认归属；无则为 `无已确认归属` |
+| `assignment.client_key` / `client_mac` | 设备标识（Client Identifier 优先，否则 chaddr） |
+| `assignment.starts_at` / `effective_end` | 这段归属从确认开始、到释放/拒绝/到期或仍有效为止 |
+| `assignment.valid_until` | 最近一次 ACK 承诺的有效期（续租会延长） |
+| `assignment.evidence` | 确认依据：`DHCPACK`、server identifier（Option 54）、XID、确认时间 |
+| `live.status` / `live.client_key` | 该地址在**当前**租约表中的状态（bound/offered/declined/free），与历史答案分开 |
+| `has_reservation` | 该时刻无已确认归属、但当前仅有 OFFER 预留时为 `true` |
+| `assignment_history` | 该地址全部已确认时段（最新在前），便于核对历史 |
+
+语义与边界：
+
+- **只记录 ACK 确认过的归属**。仅有 OFFER 预留、或该时刻处于两次归属之间的空档，
+  都返回 `无已确认归属`（并区分“仅有预留”与“空闲”）。DHCPACK 与归属记录在
+  **同一个 `BEGIN IMMEDIATE` 事务**里提交；提交失败则不发 ACK，也不会留下记录。
+- **续租 = 延长同一次归属**：不新增时段、起始时刻不变，只延长 `valid_until`。
+- **RELEASE / DECLINE / 到期 = 截止**：时段在事件时刻结束（到期则截止于原到期时刻），
+  之后可再分配给别的设备；旧时段仍可按历史时刻查到。
+- **时段不重叠**：同一地址同一时刻最多一条开放时段（部分唯一索引兜底），写入前还会
+  校验上一条时段已结束。
+- **重启后仍可查**：记录在 SQLite 数据卷内，重启不丢。
+- 池外地址、非法 IP 或非法时间返回 `422`。
 
 ## 配置（环境变量）
 
@@ -79,6 +121,9 @@ ACK。中继（giaddr 非零）请求会被忽略——本服务不监听 67/udp
 `http://localhost:8080/`
 
 - 地址池总览：每个地址的空闲 / 已预留 / 已确认 / 隔离状态与剩余时间。
+- 按地址与 UTC 时刻查询归属：输入 IPv4 与 ISO-8601 时刻（留空为当前；提供“填入当前
+  UTC 时刻”“最近一次 ACK 时刻”按钮），显示设备标识、归属时段、本次有效期与确认依据，
+  以及该地址的完整已确认时段表。无归属时明确显示“无已确认归属”及原因。
 - 发送 DHCP 报文：选择 DISCOVER / REQUEST / RELEASE、MAC（可加 Client Identifier）、
   Hostname、Requested IP、ciaddr、Server Identifier、XID；可发往本服务的 UDP
   监听端口，也可自定义主机与端口。发出的报文十六进制与解析后的响应会一并展示。
@@ -98,6 +143,11 @@ python3 scripts/drill.py race --clients 20  # 并发争抢（超出池容量也�
 python3 scripts/drill.py expire           # 等 OFFER 过期后回收、旧预留不能再确认
 python3 scripts/drill.py simulate         # 通过网页 API 发真实报文
 python3 scripts/drill.py commit-failure   # 注入提交失败：必须不 ACK，重试后恢复
+
+# 归属历史：续租延长、释放截止、释放后重分配、不重叠
+python3 scripts/drill.py ownership
+docker compose restart dhcp
+python3 scripts/drill.py ownership-after   # 重启后历史仍可查
 
 # 重启演练（两步之间执行 docker compose restart dhcp）
 python3 scripts/drill.py restart-before
@@ -127,7 +177,9 @@ python3 -m unittest discover -s tests -v
 覆盖：报文编解码、OFFER 占用与过期、越权 REQUEST/续租/RELEASE、其他服务器选择、
 重传幂等、并发争抢（线程屏障同时 DISCOVER / 同一客户端并发）、池耗尽、重启后租约
 存活与不可抢占、第二实例锁、提交失败不发 ACK 且状态未污染、真实 UDP 往返、
-网页 API 与过期回收。
+网页 API 与过期回收。归属历史另覆盖：仅 OFFER 不算归属、空档无归属、续租延长同一
+时段、释放截止后重分配且旧时段可查不重叠、DECLINE/到期截止于正确时刻、提交失败
+不留下记录、重启后仍可查询、越界地址与非法时刻返回 422。
 
 ## 已知限制
 

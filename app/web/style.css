@@ -177,6 +177,32 @@ td.detail { white-space: normal; max-width: 360px; color: var(--muted); }
 
 .empty { color: var(--muted); font-style: italic; }
 
+.ownership-result {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #0b1116;
+}
+.ownership-result.found { border-color: #24512f; }
+.ownership-result.none { border-color: #5a4a20; }
+.ownership-headline { font-size: 14px; font-weight: 600; }
+.ownership-result.found .ownership-headline { color: var(--ok); }
+.ownership-result.none .ownership-headline { color: var(--warn); }
+.ownership-detail { color: var(--muted); font-size: 12px; margin-top: 4px; }
+.ownership-result dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 16px;
+  margin: 12px 0 0;
+  font-size: 12px;
+}
+.ownership-result dt { color: var(--muted); }
+.ownership-result dd { margin: 0; word-break: break-all; }
+
+.history { margin-top: 18px; }
+.history h3 { font-size: 13px; margin: 0 0 10px; color: var(--muted); font-weight: 500; }
+
 footer {
   padding: 0 28px 28px;
   color: #5d6b78;

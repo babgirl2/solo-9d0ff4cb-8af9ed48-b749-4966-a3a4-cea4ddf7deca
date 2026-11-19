@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
+import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query
@@ -27,7 +29,7 @@ from .dhcp.packet import (
     parse_packet,
 )
 from .dhcp.server import DhcpService, UdpDhcpServer
-from .dhcp.store import LeaseStore
+from .dhcp.store import LeaseStore, iso_ms
 
 log = logging.getLogger("dhcp.web")
 
@@ -101,6 +103,30 @@ def _parse_ip(value: str | None, field: str):
         return ipaddress.IPv4Address(value)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=f"{field} is not IPv4: {value}") from exc
+
+
+def _parse_utc(value: str, field: str) -> tuple[float, str]:
+    """Parse an ISO-8601 instant; naive input is interpreted as UTC.
+
+    Returns the epoch timestamp and the exact UTC instant we resolved, so the
+    client can see unambiguously which moment was queried.
+    """
+    text = value.strip()
+    if not text:
+        raise HTTPException(status_code=422, detail=f"{field} must not be empty")
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{field} is not an ISO-8601 time: {value}",
+        ) from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    parsed = parsed.astimezone(timezone.utc)
+    return parsed.timestamp(), parsed.strftime("%Y-%m-%dT%H:%M:%S.") + (
+        f"{parsed.microsecond // 1000:03d}Z"
+    )
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -204,6 +230,39 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def events(limit: int = Query(default=100, ge=1, le=500)):
         _settings, store, _service, _notifier = deps()
         return {"events": store.list_events(limit)}
+
+    @app.get("/api/ownership")
+    async def ownership(
+        ip: str = Query(description="IPv4 address inside the configured pool"),
+        at: str | None = Query(
+            default=None,
+            description="UTC instant, ISO-8601 (Z or offset). Defaults to now.",
+        ),
+    ):
+        """Who did this server confirm as the owner of `ip` at instant `at`?"""
+        _settings, store, _service, _notifier = deps()
+        address = _parse_ip(ip, "ip")
+        if address is None:
+            raise HTTPException(status_code=422, detail="ip is required")
+        if address not in store.settings.pool_ips():
+            raise HTTPException(
+                status_code=422,
+                detail=f"{ip} is outside the configured pool "
+                f"{store.settings.pool_start}-{store.settings.pool_end}",
+            )
+        if at is None:
+            when = time.time()
+            when_iso = iso_ms(when)
+        else:
+            when, when_iso = _parse_utc(at, "at")
+        try:
+            result = store.who_had(str(address), when)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        payload = result.as_dict()
+        payload["at"] = when_iso
+        payload["assignment_history"] = store.assignment_history(str(address), 50)
+        return payload
 
     @app.post("/api/drill/inject-commit-failure")
     async def inject_commit_failure(count: int = Query(default=1, ge=1, le=10)):

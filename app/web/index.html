@@ -81,6 +81,42 @@
     <pre id="sim-result" class="result hidden"></pre>
   </section>
 
+  <section class="card" id="ownership">
+    <h2>按地址与 UTC 时刻查询归属</h2>
+    <form id="ownership-form">
+      <div class="grid">
+        <label>IPv4 地址
+          <input name="q_ip" id="q_ip" value="192.0.2.100" placeholder="192.0.2.100" required>
+        </label>
+        <label>UTC 时刻（ISO-8601，留空为当前）
+          <input name="q_at" id="q_at" placeholder="例如 2026-11-18T08:30:00Z">
+        </label>
+      </div>
+      <div class="actions">
+        <button type="submit">查询归属</button>
+        <button type="button" class="ghost" id="q-now">填入当前 UTC 时刻</button>
+        <button type="button" class="ghost" id="q-last-ack">最近一次 ACK 时刻</button>
+        <span id="q-status" class="status"></span>
+      </div>
+    </form>
+    <div id="q-result" class="ownership-result hidden"></div>
+    <div id="q-history" class="history hidden">
+      <h3>该地址的已确认归属时段</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>设备</th><th>起始 (UTC)</th><th>结束 (UTC)</th><th>结束原因</th><th>确认依据</th></tr>
+          </thead>
+          <tbody id="q-history-body"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="hint">
+      只统计服务器真正提交过 ACK 的归属。仅有 OFFER 预留、或该时刻处于两次归属之间的空档时，
+      结果显示“无已确认归属”。续租会延长同一时段；RELEASE、DECLINE、到期会提前结束时段。
+    </div>
+  </section>
+
   <section class="card">
     <h2>当前预留与租约 <span id="lease-count" class="badge"></span></h2>
     <p class="hint">OFFER 有效期内的地址会占用池资源，其他设备无法领取；RELEASE 或过期后回收。</p>

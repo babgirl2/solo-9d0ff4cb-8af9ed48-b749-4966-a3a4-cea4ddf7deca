@@ -2,6 +2,7 @@ const $ = (id) => document.getElementById(id);
 
 let currentVersion = 0;
 let pollTimer = null;
+let lastAckAt = null;
 
 const STATUS_LABEL = {
   free: "空闲",
@@ -95,6 +96,8 @@ function renderEvents(events) {
     $("events").innerHTML = `<tr><td colspan="6" class="empty">暂无事件</td></tr>`;
     return;
   }
+  const ack = events.find((e) => e.message_type === "DHCPACK");
+  if (ack) lastAckAt = ack.at;
   $("events").innerHTML = events.map((e) => `
     <tr>
       <td>${esc(e.at)}</td>
@@ -104,6 +107,67 @@ function renderEvents(events) {
       <td>${esc(e.client_key || "—")}</td>
       <td class="detail">${esc(JSON.stringify(e.detail))}</td>
     </tr>`).join("");
+}
+
+function renderOwnership(data) {
+  const box = $("q-result");
+  box.classList.remove("hidden");
+  const a = data.assignment;
+  if (a) {
+    box.className = "ownership-result found";
+    box.innerHTML = `
+      <div class="ownership-headline">${esc(data.conclusion)} · ${esc(data.ip)} @ ${esc(data.at)}</div>
+      <div class="ownership-detail">${esc(data.detail)}</div>
+      <dl>
+        <dt>设备标识</dt><dd>${esc(a.client_mac || a.client_key)}</dd>
+        <dt>主机名</dt><dd>${esc(a.hostname || "—")}</dd>
+        <dt>归属时段</dt><dd>${esc(a.starts_at)} → ${esc(a.effective_end || "仍有效")}</dd>
+        <dt>本次有效期至</dt><dd>${esc(a.valid_until)}</dd>
+        <dt>确认依据</dt><dd>DHCPACK · server ${esc(a.evidence.server_id)} · ${esc(a.evidence.confirmed_at)}${a.evidence.xid ? " · xid " + esc(a.evidence.xid) : ""}</dd>
+        <dt>结束原因</dt><dd>${esc(a.end_reason_label || "仍在该时段内")}</dd>
+        <dt>当前状态</dt><dd>${esc(STATUS_LABEL[data.live.status] || data.live.status)}</dd>
+      </dl>`;
+  } else {
+    box.className = "ownership-result none";
+    box.innerHTML = `
+      <div class="ownership-headline">${esc(data.conclusion)} · ${esc(data.ip)} @ ${esc(data.at)}</div>
+      <div class="ownership-detail">${esc(data.detail)}</div>`;
+  }
+  const history = data.assignment_history || [];
+  const historyBox = $("q-history");
+  historyBox.classList.remove("hidden");
+  $("q-history-body").innerHTML = history.length
+    ? history.map((h) => `
+      <tr>
+        <td>${esc(h.client_mac || h.client_key)}</td>
+        <td>${esc(h.starts_at)}</td>
+        <td>${esc(h.effective_end || "（仍有效）")}</td>
+        <td>${esc(h.end_reason_label || "—")}</td>
+        <td class="detail">DHCPACK · ${esc(h.evidence.server_id)} · ${esc(h.evidence.confirmed_at)}</td>
+      </tr>`).join("")
+    : `<tr><td colspan="5" class="empty">该地址尚无已确认归属</td></tr>`;
+}
+
+async function queryOwnership() {
+  const status = $("q-status");
+  const ip = $("q_ip").value.trim();
+  const at = $("q_at").value.trim();
+  if (!ip) {
+    status.textContent = "请输入 IPv4 地址";
+    return;
+  }
+  status.textContent = "查询中…";
+  try {
+    const params = new URLSearchParams({ ip });
+    if (at) params.set("at", at);
+    const res = await fetch("/api/ownership?" + params.toString(), { cache: "no-store" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    renderOwnership(data);
+    status.textContent = data.found ? "已找到已确认归属" : "无已确认归属";
+  } catch (err) {
+    status.textContent = "查询失败: " + err.message;
+  }
 }
 
 async function refresh() {
@@ -218,6 +282,22 @@ $("quick-discover").addEventListener("click", () => {
   $("kind").value = "DISCOVER";
   updateActionFields();
   sendPacket(formBody());
+});
+$("ownership-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  queryOwnership();
+});
+$("q-now").addEventListener("click", () => {
+  $("q_at").value = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+  queryOwnership();
+});
+$("q-last-ack").addEventListener("click", () => {
+  if (!lastAckAt) {
+    $("q-status").textContent = "事件列表中还没有 DHCPACK";
+    return;
+  }
+  $("q_at").value = lastAckAt;
+  queryOwnership();
 });
 
 updateTargetFields();

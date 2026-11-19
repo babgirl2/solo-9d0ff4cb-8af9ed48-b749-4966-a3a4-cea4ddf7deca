@@ -167,8 +167,101 @@ class WebAndUdpTests(unittest.TestCase):
         leases = self.client.get("/api/leases").json()["leases"]
         self.assertEqual(leases, [])
 
-    def test_web_state_reflects_expiry(self) -> None:
-        # Not using the fake clock here: 1s offer TTL exercises the durable path.
+    def test_ownership_query_reports_confirmed_owner_and_history(self) -> None:
+        # Bind a real lease, renew it, release it, then reassign to another MAC.
+        self.client.post(
+            "/api/simulate",
+            json={"kind": "DISCOVER", "mac": MAC_A, "hostname": "alpha"},
+        )
+        ack = self.client.post(
+            "/api/simulate",
+            json={
+                "kind": "REQUEST",
+                "mac": MAC_A,
+                "requested_ip": "192.0.2.100",
+                "server_id": SERVER,
+            },
+        )
+        self.assertEqual(ack.json()["action"], "DHCPACK")
+
+        found = self.client.get(
+            "/api/ownership", params={"ip": "192.0.2.100"}
+        )
+        self.assertEqual(found.status_code, 200, found.text)
+        data = found.json()
+        self.assertTrue(data["found"])
+        self.assertEqual(data["conclusion"], "确认归属")
+        self.assertEqual(data["assignment"]["client_mac"], MAC_A)
+        self.assertEqual(data["assignment"]["hostname"], "alpha")
+        self.assertEqual(data["assignment"]["evidence"]["message_type"], "DHCPACK")
+        self.assertEqual(data["assignment"]["evidence"]["server_id"], SERVER)
+        self.assertTrue(data["assignment"]["evidence"]["xid"])
+        self.assertTrue(data["at"].endswith("Z"))
+        self.assertEqual(len(data["assignment_history"]), 1)
+
+        # A gap before the confirmation has no owner.
+        past = self.client.get(
+            "/api/ownership",
+            params={"ip": "192.0.2.100", "at": "2020-01-01T00:00:00Z"},
+        ).json()
+        self.assertFalse(past["found"])
+        self.assertEqual(past["conclusion"], "无已确认归属")
+
+        # Release, then B binds the same address.
+        self.client.post(
+            "/api/simulate",
+            json={"kind": "RELEASE", "mac": MAC_A, "ciaddr": "192.0.2.100"},
+        )
+        self.client.post(
+            "/api/simulate", json={"kind": "DISCOVER", "mac": MAC_B}
+        )
+        self.client.post(
+            "/api/simulate",
+            json={
+                "kind": "REQUEST",
+                "mac": MAC_B,
+                "requested_ip": "192.0.2.100",
+                "server_id": SERVER,
+            },
+        )
+        history = self.client.get(
+            "/api/ownership", params={"ip": "192.0.2.100"}
+        ).json()["assignment_history"]
+        self.assertEqual(len(history), 2)
+        self.assertEqual(history[0]["client_mac"], MAC_B)
+        self.assertEqual(history[1]["client_mac"], MAC_A)
+        self.assertEqual(history[1]["end_reason"], "release")
+        self.assertLessEqual(
+            history[1]["effective_end"], history[0]["starts_at"]
+        )
+
+    def test_ownership_query_rejects_bad_input(self) -> None:
+        outside = self.client.get(
+            "/api/ownership", params={"ip": "198.51.100.7"}
+        )
+        self.assertEqual(outside.status_code, 422)
+        bad_ip = self.client.get("/api/ownership", params={"ip": "not-an-ip"})
+        self.assertEqual(bad_ip.status_code, 422)
+        bad_time = self.client.get(
+            "/api/ownership",
+            params={"ip": "192.0.2.100", "at": "yesterday"},
+        )
+        self.assertEqual(bad_time.status_code, 422)
+
+    def test_ownership_offer_only_is_not_confirmed(self) -> None:
+        self.client.post(
+            "/api/simulate", json={"kind": "DISCOVER", "mac": MAC_A}
+        )
+        data = self.client.get(
+            "/api/ownership", params={"ip": "192.0.2.100"}
+        ).json()
+        self.assertFalse(data["found"])
+        self.assertTrue(data["has_reservation"])
+        self.assertEqual(data["live"]["status"], "offered")
+        self.assertEqual(data["conclusion"], "无已确认归属")
+        self.assertEqual(data["assignment_history"], [])
+
+    def test_web_state_reflects_expiry(self) -> None:        # Not using the fake clock here: 1s offer TTL exercises the durable path.
         self.client.__exit__(None, None, None)
         self.tmp.cleanup()
         self.tmp = tempfile.TemporaryDirectory()

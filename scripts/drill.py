@@ -414,6 +414,121 @@ def scenario_commit_failure(lab: Lab) -> None:
     lab.release(mac, ip, server_id)
 
 
+def scenario_ownership(lab: Lab, state_path: str) -> None:
+    """Query past ownership: renewal, release, reassignment, gap, restart."""
+    print("== 按地址与 UTC 时刻查询归属 ==")
+    lab.wait_health()
+    mac_a, mac_b = "02:00:00:01:aa:11", "02:00:00:01:bb:12"
+    server_id = lab.server_id()
+
+    offer = lab.discover(mac_a)
+    check(offer is not None and offer["type"] == OFFER, "A 收到 OFFER")
+    ip = offer["yiaddr"]
+
+    before = lab.get(f"/api/ownership?ip={ip}")
+    check(not before["found"], "仅 OFFER 预留时明确显示无已确认归属")
+    check(before["has_reservation"], "同时能看到该地址确有预留")
+    check(before["assignment_history"] == [], "尚未写入任何已确认归属记录")
+
+    ack = lab.request(mac_a, ip, server_id=server_id)
+    check(ack is not None and ack["type"] == ACK, "A 收到 ACK")
+    bound = lab.get(f"/api/ownership?ip={ip}")
+    check(bound["found"], "ACK 后立刻可按地址查到归属")
+    check(bound["assignment"]["client_mac"] == mac_a, "归属设备就是 A")
+    check(bound["assignment"]["evidence"]["message_type"] == "DHCPACK"
+          and bound["assignment"]["evidence"]["server_id"] == server_id,
+          "结果带确认依据（DHCPACK + server identifier + xid）")
+    first_valid_until = bound["assignment"]["valid_until"]
+    first_id = bound["assignment"]["id"]
+    ack_instant = bound["at"]
+
+    time.sleep(1.2)
+    renew = lab.request(mac_a, None, ciaddr=ip, server_id=server_id)
+    check(renew is not None and renew["type"] == ACK, "A 凭 ciaddr 续租得到 ACK")
+    renewed = lab.get(f"/api/ownership?ip={ip}")
+    check(renewed["assignment"]["id"] == first_id, "续租沿用同一条归属记录")
+    check(renewed["assignment"]["starts_at"] == bound["assignment"]["starts_at"],
+          "续租不改变归属起始时刻")
+    check(renewed["assignment"]["valid_until"] > first_valid_until,
+          "续租延长了本次有效期")
+    at_ack = lab.get(f"/api/ownership?ip={ip}&at={ack_instant}")
+    check(at_ack["found"], "原确认时刻仍可查到该次归属")
+
+    # Release ends the interval at the release instant.
+    time.sleep(1.2)
+    lab.release(mac_a, ip, server_id)
+    time.sleep(0.5)
+    after_release = lab.get(f"/api/ownership?ip={ip}")
+    if after_release["found"]:
+        fail("释放后当前时刻仍显示已确认归属")
+    ok("释放后当前时刻显示无已确认归属")
+    history = lab.get(f"/api/ownership?ip={ip}")["assignment_history"]
+    check(len(history) == 1 and history[0]["end_reason"] == "release",
+          "历史时段仍在，结束原因为 release")
+    released_end = history[0]["effective_end"]
+    check(history[0]["effective_end"] < history[0]["valid_until"],
+          "释放把时段截止到释放时刻（早于原有效期）")
+    check(lab.get(f"/api/ownership?ip={ip}&at={ack_instant}")["found"],
+          "释放后旧时段仍可按原时刻查到")
+
+    # Reassign the same address to B; both intervals remain, non-overlapping.
+    offer_b = lab.discover(mac_b)
+    check(offer_b is not None and offer_b["yiaddr"] == ip, "B 领到同一地址的 OFFER")
+    ack_b = lab.request(mac_b, ip, server_id=server_id)
+    check(ack_b is not None and ack_b["type"] == ACK, "B 获得 ACK")
+    now_owner = lab.get(f"/api/ownership?ip={ip}")
+    check(now_owner["assignment"]["client_mac"] == mac_b, "现在归属 B")
+    history = now_owner["assignment_history"]
+    check(len(history) == 2, "同一地址保留两条已确认归属记录")
+    check(history[1]["client_mac"] == mac_a and history[0]["client_mac"] == mac_b,
+          "旧时段属于 A，新时段属于 B")
+    check(history[1]["effective_end"] <= history[0]["starts_at"],
+          "旧时段结束不晚于新时段开始（不重叠）")
+    check(released_end == history[1]["effective_end"], "A 的时段仍截止于释放时刻")
+
+    # A time in the middle of A's first interval returns A, not B.
+    mid_a = _midpoint(history[1]["starts_at"], history[1]["effective_end"])
+    check(lab.get(f"/api/ownership?ip={ip}&at={mid_a}")["assignment"]["client_mac"] == mac_a,
+          "A 的时段内查到 A")
+
+    with open(state_path, "w", encoding="utf-8") as handle:
+        json.dump(
+            {
+                "mac_a": mac_a, "mac_b": mac_b, "ip": ip,
+                "mid_a": mid_a, "ack_instant": ack_instant,
+            },
+            handle,
+        )
+    print(f"  已保存 {state_path}；现在重启服务：docker compose restart dhcp")
+    print("  再运行: python3 scripts/drill.py ownership-after")
+
+
+def _midpoint(start: str, end: str) -> str:
+    import datetime as dt
+
+    def parse(value: str) -> dt.datetime:
+        return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+    middle = parse(start) + (parse(end) - parse(start)) / 2
+    return middle.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def scenario_ownership_after(lab: Lab, state_path: str) -> None:
+    print("== 重启后仍可查询历史归属 ==")
+    with open(state_path, encoding="utf-8") as handle:
+        saved = json.load(handle)
+    lab.wait_health()
+    ip = saved["ip"]
+    history = lab.get(f"/api/ownership?ip={ip}")["assignment_history"]
+    check(len(history) == 2, "重启后两条归属时段都还在")
+    check(history[0]["client_mac"] == saved["mac_b"], "最新时段属于 B")
+    check(history[1]["client_mac"] == saved["mac_a"], "旧时段属于 A")
+    past = lab.get(f"/api/ownership?ip={ip}&at={saved['mid_a']}")
+    check(past["found"] and past["assignment"]["client_mac"] == saved["mac_a"],
+          "重启后仍能按历史时刻查到 A")
+    lab.release(saved["mac_b"], ip, lab.server_id())
+
+
 def scenario_simulate(lab: Lab) -> None:
     print("== 网页模拟接口发真实报文 ==")
     lab.wait_health()
@@ -452,6 +567,8 @@ def main() -> None:
     sub.add_parser("restart-before")
     sub.add_parser("restart-after")
     sub.add_parser("commit-failure")
+    sub.add_parser("ownership")
+    sub.add_parser("ownership-after")
 
     args = parser.parse_args()
     lab = Lab(args.host, args.port, args.api, args.timeout)
@@ -469,6 +586,10 @@ def main() -> None:
         scenario_restart_after(lab, args.state)
     elif args.scenario == "commit-failure":
         scenario_commit_failure(lab)
+    elif args.scenario == "ownership":
+        scenario_ownership(lab, args.state)
+    elif args.scenario == "ownership-after":
+        scenario_ownership_after(lab, args.state)
 
 
 if __name__ == "__main__":

@@ -501,6 +501,230 @@ class RestartAndFailureTests(unittest.TestCase):
             h.close()
 
 
+class OwnershipHistoryTests(unittest.TestCase):
+    """`who_had` must reflect only server-confirmed (ACK) ownership."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.settings = make_settings(self.tmp.name)
+        self.clock = FakeClock()
+        self.h = Harness(self.settings, self.clock)
+
+    def tearDown(self) -> None:
+        self.h.close()
+        self.tmp.cleanup()
+
+    def _bind(self, mac: str, xid: int = 2) -> str:
+        _o, offer = self.h.send(discover(mac, xid=xid - 1))
+        ip = str(offer.yiaddr)
+        outcome, _ack = self.h.send(request(mac, ip, xid=xid))
+        self.assertEqual(outcome.action, "ack")
+        return ip
+
+    def test_offer_only_is_not_a_confirmed_owner(self) -> None:
+        _o, offer = self.h.send(discover(MAC_A))
+        ip = str(offer.yiaddr)
+        result = self.h.store.who_had(ip, self.clock.now)
+        self.assertIsNone(result.assignment)
+        self.assertTrue(result.has_reservation)
+        self.assertEqual(result.live_status, "offered")
+        self.assertEqual(result.as_dict()["conclusion"], "无已确认归属")
+
+    def test_empty_address_and_gap_report_no_owner(self) -> None:
+        started = self.clock.now
+        ip = self._bind(MAC_A)
+        # Before the ACK, the address had no confirmed owner.
+        before = self.h.store.who_had(ip, started - 5)
+        self.assertIsNone(before.assignment)
+        self.assertEqual(before.as_dict()["conclusion"], "无已确认归属")
+
+        self.clock.advance(10)
+        self.h.send(release(MAC_A, ip))
+        self.clock.advance(5)
+        gap = self.h.store.who_had(ip, self.clock.now)
+        self.assertIsNone(gap.assignment)
+        self.assertEqual(gap.live_status, "free")
+        # The historical interval is still queryable at its own time.
+        past = self.h.store.who_had(ip, started + 0.5)
+        self.assertIsNotNone(past.assignment)
+        self.assertEqual(past.assignment.client_key, "mac:" + MAC_A)
+
+    def test_renewal_extends_the_same_interval(self) -> None:
+        started = self.clock.now
+        ip = self._bind(MAC_A)
+        first = self.h.store.who_had(ip, started + 1).assignment
+        self.assertIsNotNone(first)
+        self.h.clock.advance(30)
+        outcome, _ = self.h.send(request(MAC_A, None, ciaddr=ip))
+        self.assertEqual(outcome.action, "ack")
+        second = self.h.store.who_had(ip, started + 31).assignment
+        self.assertIsNotNone(second)
+        self.assertEqual(second.id, first.id)
+        self.assertEqual(second.started_at, started)
+        self.assertGreater(second.valid_until, first.valid_until)
+        self.assertEqual(len(self.h.store.assignment_history(ip)), 1)
+
+    def test_release_ends_interval_and_reassignment_does_not_overlap(self) -> None:
+        started = self.clock.now
+        ip = self._bind(MAC_A)
+        released_at = started + 20
+        self.clock.advance(20)
+        outcome, _ = self.h.send(release(MAC_A, ip))
+        self.assertEqual(outcome.action, "released")
+
+        # A's historical interval is still readable and ends at the release.
+        a = self.h.store.who_had(ip, started + 5).assignment
+        self.assertIsNotNone(a)
+        self.assertEqual(a.client_key, "mac:" + MAC_A)
+        self.assertEqual(a.effective_end, released_at)
+        self.assertEqual(a.end_reason, "release")
+        self.assertIsNone(self.h.store.who_had(ip, released_at).assignment)
+
+        # B gets the same address later; both intervals remain queryable.
+        self.clock.advance(10)
+        b_start = self.clock.now
+        _o, offer_b = self.h.send(discover(MAC_B))
+        self.assertEqual(str(offer_b.yiaddr), ip)
+        outcome, _ = self.h.send(request(MAC_B, ip))
+        self.assertEqual(outcome.action, "ack")
+
+        self.assertEqual(
+            self.h.store.who_had(ip, started + 5).assignment.client_key,
+            "mac:" + MAC_A,
+        )
+        self.assertEqual(
+            self.h.store.who_had(ip, b_start + 1).assignment.client_key,
+            "mac:" + MAC_B,
+        )
+        history = self.h.store.assignment_history(ip)
+        self.assertEqual(len(history), 2)
+        a_row, b_row = history[1], history[0]  # newest first
+        self.assertLessEqual(
+            _parse_iso(a_row["effective_end"]), _parse_iso(b_row["starts_at"])
+        )
+        # Every pair of intervals for the address is non-overlapping.
+        self._assert_no_overlap(history)
+
+    def test_decline_ends_interval(self) -> None:
+        from app.dhcp.packet import DHCPDECLINE
+
+        started = self.clock.now
+        ip = self._bind(MAC_A)
+        self.clock.advance(5)
+        packet = build_packet(
+            op=1,
+            xid=9,
+            chaddr=mac_bytes(MAC_A),
+            message_type=DHCPDECLINE,
+            options={
+                OPTION_REQUESTED_IP: ipaddress.IPv4Address(ip).packed,
+                OPTION_SERVER_ID: ipaddress.IPv4Address(SERVER).packed,
+                OPTION_CLIENT_ID: b"\x01" + mac_bytes(MAC_A),
+            },
+        )
+        outcome, _ = self.h.send(packet)
+        self.assertEqual(outcome.action, "quarantined")
+        a = self.h.store.who_had(ip, started + 1).assignment
+        self.assertIsNotNone(a)
+        self.assertEqual(a.end_reason, "decline")
+        self.assertEqual(a.effective_end, started + 5)
+        self.assertIsNone(self.h.store.who_had(ip, started + 5).assignment)
+
+    def test_expiry_ends_interval_at_its_own_expiry(self) -> None:
+        started = self.clock.now
+        ip = self._bind(MAC_A)
+        lease = self.h.store.list_leases()[0]
+        expiry = _parse_iso(lease["expires_at"])
+        # Sweep well after expiry; the interval must not extend to sweep time.
+        self.clock.advance(self.settings.lease_time + 50)
+        self.h.send(discover(MAC_B))
+        history = self.h.store.assignment_history(ip)
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["end_reason"], "expired")
+        self.assertEqual(_parse_iso(history[0]["effective_end"]), expiry)
+        self.assertIsNone(self.h.store.who_had(ip, expiry).assignment)
+        self.assertIsNotNone(self.h.store.who_had(ip, expiry - 1).assignment)
+        self.assertGreaterEqual(expiry, started)
+
+    def test_query_after_validity_without_sweep_has_no_owner(self) -> None:
+        # No transaction runs between ACK and the query, so the bound row and
+        # the open interval are both still present; validity must still cap it.
+        started = self.clock.now
+        ip = self._bind(MAC_A)
+        self.assertIsNotNone(
+            self.h.store.who_had(ip, started + self.settings.lease_time - 1).assignment
+        )
+        self.assertIsNone(
+            self.h.store.who_had(ip, started + self.settings.lease_time).assignment
+        )
+        # The stored/history view still describes the interval as open until
+        # a transaction sweeps it; the answer above is the historical one.
+        self.assertEqual(self.h.store.assignment_history(ip)[0]["end_reason"], None)
+
+    def test_commit_failure_leaves_no_ownership_record(self) -> None:
+        _o, offer = self.h.send(discover(MAC_A))
+        ip = str(offer.yiaddr)
+
+        original = self.h.store._commit
+
+        def broken_commit(conn):
+            raise OSError("simulated disk failure")
+
+        self.h.store._commit = broken_commit  # type: ignore[method-assign]
+        outcome, reply = self.h.send(request(MAC_A, ip))
+        self.assertIsNone(reply)
+        self.assertEqual(outcome.action, "store-error")
+        self.assertIsNone(self.h.store.who_had(ip, self.clock.now).assignment)
+        self.assertEqual(self.h.store.assignment_history(ip), [])
+
+        self.h.store._commit = original  # type: ignore[method-assign]
+        outcome, _ack = self.h.send(request(MAC_A, ip))
+        self.assertEqual(outcome.action, "ack")
+        self.assertIsNotNone(self.h.store.who_had(ip, self.clock.now).assignment)
+
+    def test_ownership_survives_restart(self) -> None:
+        ip = self._bind(MAC_A)
+        at = self.clock.now + 1
+        self.h.close()
+
+        self.h = Harness(self.settings, self.clock)
+        result = self.h.store.who_had(ip, at)
+        self.assertIsNotNone(result.assignment)
+        self.assertEqual(result.assignment.client_key, "mac:" + MAC_A)
+        self.assertEqual(
+            result.assignment.as_dict()["evidence"]["server_id"], SERVER
+        )
+
+    def test_outside_pool_is_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            self.h.store.who_had("192.0.2.200", self.clock.now)
+
+    @staticmethod
+    def _assert_no_overlap(history: list[dict]) -> None:
+        spans = sorted(
+            (
+                _parse_iso(row["starts_at"]),
+                _parse_iso(row["effective_end"]) if row["effective_end"] else None,
+            )
+            for row in history
+        )
+        for (_s1, e1), (s2, e2) in zip(spans, spans[1:]):
+            # An interval that never ends (still open) may only overlap the
+            # interval that contains "now", and history is newest-first.
+            if e1 is None:
+                continue
+            if e1 > s2 and e2 is not None:
+                raise AssertionError(f"ownership intervals overlap: {spans}")
+
+
+def _parse_iso(value: str) -> float:
+    from datetime import datetime, timezone
+
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).replace(
+        tzinfo=timezone.utc
+    ).timestamp()
+
+
 class PoolExhaustionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
